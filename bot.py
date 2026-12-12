@@ -69,7 +69,6 @@ def resolve_media_url(val):
     if val.startswith("http://") or val.startswith("https://"):
         return val
     if val.startswith("/"):
-        # Agar /audio/... ya /images/... hai toh R2 bucket se jodein
         clean = val.lstrip("/")
         if clean.startswith("audio/") or clean.startswith("images/"):
             return f"{R2_BASE_URL}/{clean}"
@@ -183,17 +182,18 @@ def get_audio_candidates(ep_id, ep_obj=None):
     raw_audio = ep_obj.get("audioUrl") if isinstance(ep_obj, dict) else None
     log(f"[EPISODE FIELDS] id={ep_id} | audioUrl={raw_audio}")
 
+    # Primary stream endpoint verified from DevTools
+    candidates.append(f"{BASE_URL}/api/episodes/{ep_id}/audio")
+
     if isinstance(raw_audio, str) and raw_audio.strip():
         resolved = resolve_media_url(raw_audio.strip())
-        if resolved:
+        if resolved and resolved not in candidates:
             candidates.append(resolved)
     else:
-        debug_notes.append("audioUrl=None (server ne link nahi diya)")
+        debug_notes.append("audioUrl=None in list (using /audio stream)")
 
     api_urls = [
         f"{BASE_URL}/api/episodes/{ep_id}/audio-url",
-        f"{BASE_URL}/api/episodes/{ep_id}/stream",
-        f"{BASE_URL}/api/episodes/{ep_id}/play",
         f"{BASE_URL}/api/episodes/{ep_id}"
     ]
     for api_url in api_urls:
@@ -208,11 +208,11 @@ def get_audio_candidates(ep_id, ep_obj=None):
                         if isinstance(u, str) and u.strip():
                             res_u = resolve_media_url(u.strip())
                             if res_u and res_u not in candidates:
-                                candidates.insert(0, res_u)
+                                candidates.append(res_u)
                 except Exception:
                     txt = res.text.strip().strip('"')
                     if txt.startswith("http") and txt not in candidates:
-                        candidates.insert(0, txt)
+                        candidates.append(txt)
             else:
                 debug_notes.append(f"{api_url.split('/')[-1]}:{res.status_code}")
         except Exception:
@@ -221,11 +221,18 @@ def get_audio_candidates(ep_id, ep_obj=None):
     return candidates, " | ".join(debug_notes)
 
 def try_download_candidates(candidates, out_path):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": f"{BASE_URL}/"
+    }
     for url in candidates:
-        for getter in [requests.get, session.get]:
+        for attempt in range(2):
             try:
-                headers = {"User-Agent": "Mozilla/5.0", "Referer": f"{BASE_URL}/"}
-                with getter(url, headers=headers, stream=True, timeout=90) as r:
+                with session.get(url, headers=headers, stream=True, timeout=90) as r:
+                    if r.status_code in [401, 403] and attempt == 0:
+                        log(f"[AUDIO AUTH] {r.status_code} on {url}, re-logging in...")
+                        login_to_site()
+                        continue
                     if r.status_code == 200:
                         with open(out_path, "wb") as f:
                             for chunk in r.iter_content(chunk_size=1024 * 512):
@@ -233,8 +240,12 @@ def try_download_candidates(candidates, out_path):
                                     f.write(chunk)
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
                             return True, url
+                    else:
+                        log(f"[DL STATUS] {url} -> {r.status_code}")
+                        break
             except Exception as e:
                 log(f"[DL TRY FAIL] {url} -> {e}")
+                break
     return False, None
 
 def download_image_file(url, out_path):
@@ -759,5 +770,5 @@ async def handle_single_episode(client, callback_query):
         )
 
 login_to_site()
-log(">>> Naman Story Bot v8 (R2 Direct Audio + Episode Thumbnails + Cancel/AutoSet) is READY!")
+log(">>> Naman Story Bot v9 (/api/episodes/{id}/audio) is READY!")
 app.run()
