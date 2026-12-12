@@ -4,7 +4,6 @@ import json
 import asyncio
 import subprocess
 import requests
-from urllib.parse import urlparse
 from dotenv import load_dotenv
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -20,6 +19,7 @@ EMAIL = os.getenv("SITE_EMAIL", "Anilk242843@gmail.com")
 PASSWORD = os.getenv("SITE_PASSWORD", "ROHIT12345")
 
 BASE_URL = "https://www.namanstorybook.in"
+R2_BASE_URL = "https://pub-795a8fae95aa4ddc826cae8c72cdc09b.r2.dev"
 
 session = requests.Session()
 session.headers.update({
@@ -35,32 +35,10 @@ EPISODE_STORE = {}
 USER_STATE = {}
 CANCEL_FLAGS = {}
 TRACKER_FILE = "autoset_data.json"
-CDN_CACHE_FILE = "cdn_base.txt"
 TRACKER_RUNNING = False
 
 def log(msg):
     print(msg, flush=True)
-
-def save_cdn_base(full_url):
-    try:
-        p = urlparse(full_url)
-        if p.scheme and p.netloc and "namanstorybook.in" not in p.netloc:
-            base = f"{p.scheme}://{p.netloc}"
-            with open(CDN_CACHE_FILE, "w") as f:
-                f.write(base)
-            return base
-    except Exception:
-        pass
-    return None
-
-def load_cdn_base():
-    if os.path.exists(CDN_CACHE_FILE):
-        try:
-            with open(CDN_CACHE_FILE, "r") as f:
-                return f.read().strip()
-        except Exception:
-            pass
-    return None
 
 def load_tracker():
     if os.path.exists(TRACKER_FILE):
@@ -84,19 +62,19 @@ async def safe_edit(message, text):
     except Exception:
         pass
 
-def resolve_media_url(val, fallback_cdn=None):
-    """Relative path, R2 key, ya full URL ko valid download link me badalna"""
+def resolve_media_url(val):
     if not val or not isinstance(val, str):
         return None
     val = val.strip()
     if val.startswith("http://") or val.startswith("https://"):
-        save_cdn_base(val)
         return val
-    cdn = fallback_cdn or load_cdn_base() or BASE_URL
     if val.startswith("/"):
-        # Pehle CDN ya BASE_URL se jodein
-        return f"{BASE_URL}{val}"
-    return f"{cdn.rstrip('/')}/{val.lstrip('/')}"
+        # Agar /audio/... ya /images/... hai toh R2 bucket se jodein
+        clean = val.lstrip("/")
+        if clean.startswith("audio/") or clean.startswith("images/"):
+            return f"{R2_BASE_URL}/{clean}"
+        return f"{BASE_URL}/{clean}"
+    return f"{R2_BASE_URL}/{val.lstrip('/')}"
 
 def login_to_site():
     session.cookies.clear()
@@ -127,14 +105,7 @@ def fetch_all_stories():
         res = session.get(f"{BASE_URL}/api/stories", timeout=12)
         if res.status_code == 200:
             data = res.json()
-            stories = data if isinstance(data, list) else data.get("stories", [])
-            # Kisi bhi story ke coverImage ya free episode se CDN domain auto-detect karna
-            for s in stories:
-                if isinstance(s, dict):
-                    cov = s.get("coverImage")
-                    if isinstance(cov, str) and cov.startswith("http"):
-                        save_cdn_base(cov)
-            return stories
+            return data if isinstance(data, list) else data.get("stories", [])
     except Exception:
         pass
     return []
@@ -171,9 +142,8 @@ def get_full_story_details(identifier):
     return story_obj
 
 def extract_episode_meta(ep, idx, fallback_cover=None):
-    """Exact EpKeys: ['id', 'storyId', 'title', 'description', 'thumbnail', 'episodeNumber', 'episodeEnd', 'episodeLabel', 'audioUrl']"""
     if not isinstance(ep, dict):
-        return str(ep), f"Ep {idx}", f"Episode {idx}", fallback_cover
+        return str(ep), f"Ep {idx}", f"Episode {idx}", resolve_media_url(fallback_cover)
 
     ep_id = str(ep.get("id") or "")
     raw_title = (ep.get("title") or "").strip()
@@ -181,7 +151,6 @@ def extract_episode_meta(ep, idx, fallback_cover=None):
     ep_end = ep.get("episodeEnd")
     ep_label = (ep.get("episodeLabel") or "").strip()
 
-    # Exact Episode Number Range (jaise 1002-1003)
     if ep_label:
         num_str = ep_label
     elif ep_num and ep_end and str(ep_num) != str(ep_end):
@@ -195,7 +164,6 @@ def extract_episode_meta(ep, idx, fallback_cover=None):
     btn_label = f"E{clean_num}"
 
     if raw_title:
-        # Agar title me pehle se number nahi hai toh jodein
         if clean_num not in raw_title:
             full_title = f"{clean_num}. {raw_title}"
         else:
@@ -203,43 +171,25 @@ def extract_episode_meta(ep, idx, fallback_cover=None):
     else:
         full_title = f"Episode {clean_num}"
 
-    # Episode ki apni thumbnail nikalna
     raw_thumb = ep.get("thumbnail") or ep.get("coverImage") or ep.get("image")
     ep_image = resolve_media_url(raw_thumb) if raw_thumb else resolve_media_url(fallback_cover)
 
     return ep_id, btn_label, full_title, ep_image
 
-def get_audio_candidates(ep_id, ep_obj=None, story_cover=None):
-    """Purchase bypass: Direct ep_obj['audioUrl'] + CDN/Base URL combinations + API fallback"""
+def get_audio_candidates(ep_id, ep_obj=None):
     candidates = []
     debug_notes = []
 
-    raw_audio_field = ep_obj.get("audioUrl") if isinstance(ep_obj, dict) else None
-    raw_thumb_field = ep_obj.get("thumbnail") if isinstance(ep_obj, dict) else None
+    raw_audio = ep_obj.get("audioUrl") if isinstance(ep_obj, dict) else None
+    log(f"[EPISODE FIELDS] id={ep_id} | audioUrl={raw_audio}")
 
-    log(f"[EPISODE FIELDS] id={ep_id} | audioUrl={raw_audio_field} | thumbnail={raw_thumb_field}")
-    debug_notes.append(f"rawAudio={raw_audio_field}")
-    debug_notes.append(f"rawThumb={raw_thumb_field}")
+    if isinstance(raw_audio, str) and raw_audio.strip():
+        resolved = resolve_media_url(raw_audio.strip())
+        if resolved:
+            candidates.append(resolved)
+    else:
+        debug_notes.append("audioUrl=None (server ne link nahi diya)")
 
-    # 1. Agar ep_obj['audioUrl'] me value hai (Direct Bypass!)
-    if isinstance(raw_audio_field, str) and raw_audio_field.strip():
-        val = raw_audio_field.strip()
-        if val.startswith("http://") or val.startswith("https://"):
-            candidates.append(val)
-        else:
-            # CDN domain (from coverImage / thumbnail / cached R2) aur main site dono try karein
-            cdn = load_cdn_base()
-            if story_cover and story_cover.startswith("http"):
-                p = urlparse(story_cover)
-                cdn_from_cover = f"{p.scheme}://{p.netloc}"
-                candidates.append(f"{cdn_from_cover.rstrip('/')}/{val.lstrip('/')}")
-            if cdn:
-                candidates.append(f"{cdn.rstrip('/')}/{val.lstrip('/')}")
-            candidates.append(f"{BASE_URL}/{val.lstrip('/')}")
-            candidates.append(f"{BASE_URL}/api/files/{val.lstrip('/')}")
-            candidates.append(f"{BASE_URL}/uploads/{val.lstrip('/')}")
-
-    # 2. Try API endpoints (agar free preview hai ya purchased hai)
     api_urls = [
         f"{BASE_URL}/api/episodes/{ep_id}/audio-url",
         f"{BASE_URL}/api/episodes/{ep_id}/stream",
@@ -249,58 +199,39 @@ def get_audio_candidates(ep_id, ep_obj=None, story_cover=None):
     for api_url in api_urls:
         try:
             res = session.get(api_url, timeout=10)
-            if res.status_code == 401:
-                login_to_site()
-                res = session.get(api_url, timeout=10)
-
             if res.status_code == 200:
                 try:
                     d = res.json()
                     if isinstance(d, dict):
                         inner = d.get("data") or d.get("episode") or d
-                        u = (
-                            d.get("audioUrl") or d.get("url") or d.get("signedUrl")
-                            or (inner.get("audioUrl") if isinstance(inner, dict) else None)
-                        )
+                        u = d.get("audioUrl") or d.get("url") or d.get("signedUrl") or (inner.get("audioUrl") if isinstance(inner, dict) else None)
                         if isinstance(u, str) and u.strip():
-                            if u.startswith("http"):
-                                save_cdn_base(u)
-                                candidates.insert(0, u.strip())
-                            else:
-                                candidates.append(resolve_media_url(u.strip()))
+                            res_u = resolve_media_url(u.strip())
+                            if res_u and res_u not in candidates:
+                                candidates.insert(0, res_u)
                 except Exception:
                     txt = res.text.strip().strip('"')
-                    if txt.startswith("http"):
-                        save_cdn_base(txt)
+                    if txt.startswith("http") and txt not in candidates:
                         candidates.insert(0, txt)
             else:
                 debug_notes.append(f"{api_url.split('/')[-1]}:{res.status_code}")
         except Exception:
             pass
 
-    # Remove duplicates while preserving order
-    unique_candidates = []
-    for c in candidates:
-        if c and c not in unique_candidates:
-            unique_candidates.append(c)
-
-    return unique_candidates, " | ".join(debug_notes)
+    return candidates, " | ".join(debug_notes)
 
 def try_download_candidates(candidates, out_path):
-    """Sare candidate URLs ko test karke jahan se audio stream mile use download karna"""
     for url in candidates:
-        for client_getter in [requests.get, session.get]:
+        for getter in [requests.get, session.get]:
             try:
                 headers = {"User-Agent": "Mozilla/5.0", "Referer": f"{BASE_URL}/"}
-                with client_getter(url, headers=headers, stream=True, timeout=60) as r:
-                    ct = r.headers.get("Content-Type", "").lower()
-                    if r.status_code == 200 and ("audio" in ct or "octet-stream" in ct or "mp4" in ct or "mpeg" in ct or int(r.headers.get("Content-Length", "10000")) > 5000):
+                with getter(url, headers=headers, stream=True, timeout=90) as r:
+                    if r.status_code == 200:
                         with open(out_path, "wb") as f:
                             for chunk in r.iter_content(chunk_size=1024 * 512):
                                 if chunk:
                                     f.write(chunk)
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
-                            save_cdn_base(url)
                             return True, url
             except Exception as e:
                 log(f"[DL TRY FAIL] {url} -> {e}")
@@ -344,7 +275,15 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
     ep_id, btn_label, full_ep_title, ep_image_url = extract_episode_meta(ep_obj, idx, story_cover)
 
     status = await app.send_message(chat_id, f"⏳ **{full_ep_title}** fetch ho raha hai...\n*(Rokne ke liye /cancel bhejein)*")
-    candidates, debug_info = get_audio_candidates(ep_id, ep_obj, story_cover)
+    candidates, debug_info = get_audio_candidates(ep_id, ep_obj)
+
+    if not candidates:
+        await safe_edit(
+            status,
+            f"❌ **{full_ep_title}** ka audio link server par available nahi hai.\n"
+            f"🔍 `Info: {debug_info}`"
+        )
+        return
 
     safe_name = re.sub(r'[\\/*?:"<>|]', "", full_ep_title).strip().replace(" ", "_")
     raw_file = f"temp_{ep_id}.mp3"
@@ -359,7 +298,6 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
             await safe_edit(
                 status,
                 f"❌ **{full_ep_title}** download nahi ho saka.\n"
-                f"🔍 `Info: {debug_info}`\n"
                 f"🔗 `Tried: {candidates}`"
             )
             return
@@ -821,5 +759,5 @@ async def handle_single_episode(client, callback_query):
         )
 
 login_to_site()
-log(">>> Naman Story Bot v7 (Purchase Bypass + Exact EpLabel & Thumbnail) is READY!")
+log(">>> Naman Story Bot v8 (R2 Direct Audio + Episode Thumbnails + Cancel/AutoSet) is READY!")
 app.run()
