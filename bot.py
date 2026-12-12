@@ -15,7 +15,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9082003026:AAGJ4cU0bQysTVqYrKn2kTkBov3Z3iQFiMM")
 API_ID = int(os.getenv("API_ID", 32156800))
 API_HASH = os.getenv("API_HASH", "73fbf3673dd59fd129a9937ca11c00d2")
-EMAIL = os.getenv("SITE_EMAIL", "Anilk242843@gmail.com")
+EMAIL = os.getenv("SITE_EMAIL", "anilk242843@gmail.com")
 PASSWORD = os.getenv("SITE_PASSWORD", "ROHIT12345")
 
 BASE_URL = "https://www.namanstorybook.in"
