@@ -19,7 +19,7 @@ EMAIL = os.getenv("SITE_EMAIL", "anilk242843@gmail.com")
 PASSWORD = os.getenv("SITE_PASSWORD", "ROHIT12345")
 
 BASE_URL = "https://www.namanstorybook.in"
-R2_BASE_URL = "https://pub-795a8fae95aa4ddc826cae8c72cdc09b.r2.dev"
+R2_PUBLIC_URL = "https://pub-795a8fae95aa4ddc826cae8c72cdc09b.r2.dev"
 
 session = requests.Session()
 session.headers.update({
@@ -67,18 +67,16 @@ async def safe_edit(message, text):
         pass
 
 
-def resolve_media_url(val):
+def resolve_image_url(val):
     if not val or not isinstance(val, str):
         return None
     val = val.strip()
     if val.startswith("http://") or val.startswith("https://"):
         return val
-    if val.startswith("/"):
-        clean = val.lstrip("/")
-        if clean.startswith("audio/") or clean.startswith("images/"):
-            return f"{R2_BASE_URL}/{clean}"
-        return f"{BASE_URL}/{clean}"
-    return f"{R2_BASE_URL}/{val.lstrip('/')}"
+    clean = val.lstrip("/")
+    if clean.startswith("images/"):
+        return f"{R2_PUBLIC_URL}/{clean}"
+    return f"{BASE_URL}/{clean}"
 
 
 def login_to_site():
@@ -151,7 +149,7 @@ def get_full_story_details(identifier):
 
 def extract_episode_meta(ep, idx, fallback_cover=None):
     if not isinstance(ep, dict):
-        return str(ep), f"Ep {idx}", f"Episode {idx}", resolve_media_url(fallback_cover)
+        return str(ep), f"Ep {idx}", f"Episode {idx}", resolve_image_url(fallback_cover)
 
     ep_id = str(ep.get("id") or "")
     raw_title = (ep.get("title") or "").strip()
@@ -180,70 +178,112 @@ def extract_episode_meta(ep, idx, fallback_cover=None):
         full_title = f"Episode {clean_num}"
 
     raw_thumb = ep.get("thumbnail") or ep.get("coverImage") or ep.get("image")
-    ep_image = resolve_media_url(raw_thumb) if raw_thumb else resolve_media_url(fallback_cover)
+    ep_image = resolve_image_url(raw_thumb) if raw_thumb else resolve_image_url(fallback_cover)
 
     return ep_id, btn_label, full_title, ep_image
 
 
-def get_audio_candidates(ep_id, ep_obj=None):
-    candidates = []
-    debug_notes = []
+def get_signed_audio_url(ep_id):
+    """/api/episodes/{id}/audio-url se Cloudflare R2 ka signed URL nikalna"""
+    api_url = f"{BASE_URL}/api/episodes/{ep_id}/audio-url"
+    for attempt in range(2):
+        try:
+            res = session.get(api_url, timeout=15)
+            log(f"[AUDIO-URL] id={ep_id} -> Status: {res.status_code}")
+            if res.status_code in [401, 403] and attempt == 0:
+                login_to_site()
+                continue
+            if res.status_code == 200:
+                try:
+                    d = res.json()
+                    if isinstance(d, dict):
+                        inner = d.get("data") or d
+                        u = (
+                            d.get("url")
+                            or d.get("audioUrl")
+                            or d.get("signedUrl")
+                            or (inner.get("url") if isinstance(inner, dict) else None)
+                            or (inner.get("audioUrl") if isinstance(inner, dict) else None)
+                        )
+                        if isinstance(u, str) and u.startswith("http"):
+                            return u.strip()
+                    elif isinstance(d, str) and d.startswith("http"):
+                        return d.strip()
+                except Exception:
+                    txt = res.text.strip().strip('"')
+                    if txt.startswith("http"):
+                        return txt
+            break
+        except Exception as e:
+            log(f"[AUDIO-URL ERR] {ep_id} -> {e}")
+            break
+    return None
 
-    raw_audio = ep_obj.get("audioUrl") if isinstance(ep_obj, dict) else None
-    candidates.append(f"{BASE_URL}/api/episodes/{ep_id}/audio")
 
-    if isinstance(raw_audio, str) and raw_audio.strip():
-        resolved = resolve_media_url(raw_audio.strip())
-        if resolved and resolved not in candidates:
-            candidates.append(resolved)
-    else:
-        debug_notes.append("audioUrl=None")
-
-    return candidates, " | ".join(debug_notes)
-
-
-def download_audio_fast(candidates, out_path):
-    headers = {
+def download_audio_fast(ep_id, out_path):
+    """Step 1: Signed R2 URL se direct (bina cookies) fast download. Step 2: /audio fallback."""
+    r2_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Referer": f"{BASE_URL}/"
+        "Referer": f"{BASE_URL}/",
+        "Accept": "*/*"
     }
-    for url in candidates:
-        for attempt in range(2):
-            try:
-                if os.path.exists(out_path):
-                    os.remove(out_path)
-                with session.get(url, headers=headers, stream=True, timeout=(10, 120)) as r:
-                    if r.status_code in [401, 403] and attempt == 0:
-                        login_to_site()
-                        continue
-                    if r.status_code == 200:
-                        with open(out_path, "wb") as f:
-                            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                                if chunk:
-                                    f.write(chunk)
-                        if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
-                            return True, url
-                    else:
-                        break
-            except Exception as e:
-                log(f"[DL ERR] {url} -> {e}")
+
+    # 1. Primary: Signed R2 URL (super fast, no cookies/auth header)
+    signed_url = get_signed_audio_url(ep_id)
+    if signed_url:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            with requests.get(signed_url, headers=r2_headers, stream=True, timeout=(15, 120)) as r:
+                log(f"[R2 DL] Status: {r.status_code} | Size: {r.headers.get('Content-Length')}")
+                if r.status_code in [200, 206]:
+                    with open(out_path, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
+                        return True
+        except Exception as e:
+            log(f"[R2 DL ERR]: {e}")
+
+    # 2. Fallback: /api/episodes/{id}/audio stream
+    fallback_url = f"{BASE_URL}/api/episodes/{ep_id}/audio"
+    for attempt in range(2):
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            with session.get(fallback_url, headers=r2_headers, stream=True, timeout=(15, 120)) as r:
+                log(f"[FALLBACK DL] Status: {r.status_code}")
+                if r.status_code in [401, 403] and attempt == 0:
+                    login_to_site()
+                    continue
+                if r.status_code in [200, 206]:
+                    with open(out_path, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
+                        return True
                 break
-    return False, None
+        except Exception as e:
+            log(f"[FALLBACK DL ERR]: {e}")
+            break
+
+    return False
 
 
 def download_image_file(url, out_path):
-    for getter in [requests.get, session.get]:
-        try:
-            with getter(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=15) as r:
-                if r.status_code == 200:
-                    with open(out_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=1024 * 256):
-                            if chunk:
-                                f.write(chunk)
-                    if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
-                        return True
-        except Exception:
-            pass
+    try:
+        with requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=15) as r:
+            if r.status_code == 200:
+                with open(out_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            f.write(chunk)
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                    return True
+    except Exception:
+        pass
     return False
 
 
@@ -275,12 +315,7 @@ def get_audio_duration_seconds(file_path, fallback_dur=0):
 async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cover=None):
     ep_id, btn_label, full_ep_title, ep_image_url = extract_episode_meta(ep_obj, idx, story_cover)
 
-    status = await app.send_message(chat_id, f"⏳ **{full_ep_title}**...")
-    candidates, debug_info = get_audio_candidates(ep_id, ep_obj)
-
-    if not candidates:
-        await safe_edit(status, f"❌ **{full_ep_title}** ka audio link nahi mila.")
-        return
+    status = await app.send_message(chat_id, f"⏳ **{full_ep_title}** downloading...")
 
     safe_name = re.sub(r'[\\/*?:"<>|]', "", full_ep_title).strip().replace(" ", "_")
     raw_file = f"temp_{ep_id}.mp3"
@@ -288,7 +323,7 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
     thumb_file = f"thumb_{ep_id}.jpg"
 
     try:
-        ok, _ = download_audio_fast(candidates, raw_file)
+        ok = download_audio_fast(ep_id, raw_file)
         if not ok:
             await safe_edit(status, f"❌ **{full_ep_title}** download nahi ho saka.")
             return
@@ -769,5 +804,5 @@ async def handle_single_episode(client, callback_query):
 
 
 login_to_site()
-log(">>> Naman Story Bot v11 (Fast Stream & Compression) is READY!")
+log(">>> Naman Story Bot v12 (Direct Signed R2 Audio) is READY!")
 app.run()
