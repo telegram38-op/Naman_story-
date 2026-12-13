@@ -37,8 +37,10 @@ CANCEL_FLAGS = {}
 TRACKER_FILE = "autoset_data.json"
 TRACKER_RUNNING = False
 
+
 def log(msg):
     print(msg, flush=True)
+
 
 def load_tracker():
     if os.path.exists(TRACKER_FILE):
@@ -49,9 +51,11 @@ def load_tracker():
             return {}
     return {}
 
+
 def save_tracker(data):
     with open(TRACKER_FILE, "w") as f:
         json.dump(data, f, indent=4)
+
 
 async def safe_edit(message, text):
     try:
@@ -61,6 +65,7 @@ async def safe_edit(message, text):
         pass
     except Exception:
         pass
+
 
 def resolve_media_url(val):
     if not val or not isinstance(val, str):
@@ -75,6 +80,7 @@ def resolve_media_url(val):
         return f"{BASE_URL}/{clean}"
     return f"{R2_BASE_URL}/{val.lstrip('/')}"
 
+
 def login_to_site():
     session.cookies.clear()
     session.headers.pop("Authorization", None)
@@ -82,7 +88,7 @@ def login_to_site():
     payload = {"email": EMAIL, "password": PASSWORD}
     for url in login_urls:
         try:
-            res = session.post(url, json=payload, timeout=12)
+            res = session.post(url, json=payload, timeout=15)
             log(f"[LOGIN] {url} -> Status: {res.status_code}")
             if res.status_code in [200, 201]:
                 if not session.cookies.get("access_token"):
@@ -99,15 +105,17 @@ def login_to_site():
             log(f"[LOGIN ERR]: {e}")
     return False
 
+
 def fetch_all_stories():
     try:
-        res = session.get(f"{BASE_URL}/api/stories", timeout=12)
+        res = session.get(f"{BASE_URL}/api/stories", timeout=15)
         if res.status_code == 200:
             data = res.json()
             return data if isinstance(data, list) else data.get("stories", [])
     except Exception:
         pass
     return []
+
 
 def get_full_story_details(identifier):
     story_obj = None
@@ -128,7 +136,7 @@ def get_full_story_details(identifier):
     ]
     for ep_url in endpoints:
         try:
-            r = session.get(ep_url, timeout=10)
+            r = session.get(ep_url, timeout=15)
             if r.status_code == 200:
                 detail = r.json()
                 if isinstance(detail, dict):
@@ -139,6 +147,7 @@ def get_full_story_details(identifier):
             pass
 
     return story_obj
+
 
 def extract_episode_meta(ep, idx, fallback_cover=None):
     if not isinstance(ep, dict):
@@ -175,6 +184,7 @@ def extract_episode_meta(ep, idx, fallback_cover=None):
 
     return ep_id, btn_label, full_title, ep_image
 
+
 def get_audio_candidates(ep_id, ep_obj=None):
     candidates = []
     debug_notes = []
@@ -182,7 +192,6 @@ def get_audio_candidates(ep_id, ep_obj=None):
     raw_audio = ep_obj.get("audioUrl") if isinstance(ep_obj, dict) else None
     log(f"[EPISODE FIELDS] id={ep_id} | audioUrl={raw_audio}")
 
-    # Primary stream endpoint verified from DevTools
     candidates.append(f"{BASE_URL}/api/episodes/{ep_id}/audio")
 
     if isinstance(raw_audio, str) and raw_audio.strip():
@@ -198,7 +207,7 @@ def get_audio_candidates(ep_id, ep_obj=None):
     ]
     for api_url in api_urls:
         try:
-            res = session.get(api_url, timeout=10)
+            res = session.get(api_url, timeout=15)
             if res.status_code == 200:
                 try:
                     d = res.json()
@@ -220,6 +229,7 @@ def get_audio_candidates(ep_id, ep_obj=None):
 
     return candidates, " | ".join(debug_notes)
 
+
 def try_download_candidates(candidates, out_path):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -228,30 +238,37 @@ def try_download_candidates(candidates, out_path):
     for url in candidates:
         for attempt in range(2):
             try:
-                with session.get(url, headers=headers, stream=True, timeout=90) as r:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+                with session.get(url, headers=headers, stream=True, timeout=(15, 240)) as r:
                     if r.status_code in [401, 403] and attempt == 0:
                         log(f"[AUDIO AUTH] {r.status_code} on {url}, re-logging in...")
                         login_to_site()
                         continue
                     if r.status_code == 200:
                         with open(out_path, "wb") as f:
-                            for chunk in r.iter_content(chunk_size=1024 * 512):
+                            for chunk in r.iter_content(chunk_size=1024 * 256):
                                 if chunk:
                                     f.write(chunk)
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
                             return True, url
+                        else:
+                            log(f"[DL EMPTY/SMALL] {url}")
                     else:
                         log(f"[DL STATUS] {url} -> {r.status_code}")
                         break
             except Exception as e:
                 log(f"[DL TRY FAIL] {url} -> {e}")
+                if attempt == 0:
+                    continue
                 break
     return False, None
+
 
 def download_image_file(url, out_path):
     for getter in [requests.get, session.get]:
         try:
-            with getter(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=20) as r:
+            with getter(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=25) as r:
                 if r.status_code == 200:
                     with open(out_path, "wb") as f:
                         for chunk in r.iter_content(chunk_size=1024 * 128):
@@ -263,7 +280,10 @@ def download_image_file(url, out_path):
             pass
     return False
 
+
 def convert_to_m4a_compressed(input_file, output_m4a):
+    if not os.path.exists(input_file) or os.path.getsize(input_file) < 1000:
+        return None
     try:
         cmd = [
             "ffmpeg", "-y", "-i", input_file,
@@ -271,9 +291,12 @@ def convert_to_m4a_compressed(input_file, output_m4a):
             "-vn", output_m4a
         ]
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        return output_m4a
-    except Exception:
-        return input_file
+        if os.path.exists(output_m4a) and os.path.getsize(output_m4a) > 1000:
+            return output_m4a
+    except Exception as e:
+        log(f"[FFMPEG ERR]: {e}")
+    return input_file if os.path.exists(input_file) and os.path.getsize(input_file) > 1000 else None
+
 
 def get_audio_duration_seconds(file_path, fallback_dur=0):
     try:
@@ -281,6 +304,7 @@ def get_audio_duration_seconds(file_path, fallback_dur=0):
         return int(audio.info.length)
     except Exception:
         return int(fallback_dur or 0)
+
 
 async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cover=None):
     ep_id, btn_label, full_ep_title, ep_image_url = extract_episode_meta(ep_obj, idx, story_cover)
@@ -308,13 +332,17 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
         if not ok:
             await safe_edit(
                 status,
-                f"❌ **{full_ep_title}** download nahi ho saka.\n"
+                f"❌ **{full_ep_title}** download nahi ho saka (timeout ya server response issue).\n"
                 f"🔗 `Tried: {candidates}`"
             )
             return
 
         await safe_edit(status, f"⚡ M4A 64k compression...")
         final_file = convert_to_m4a_compressed(raw_file, m4a_file)
+
+        if not final_file or not os.path.exists(final_file) or os.path.getsize(final_file) < 1000:
+            await safe_edit(status, f"❌ **{full_ep_title}** ki audio file valid nahi ban payi.")
+            return
 
         api_dur = ep_obj.get("duration", 0) if isinstance(ep_obj, dict) else 0
         duration_sec = get_audio_duration_seconds(final_file, api_dur)
@@ -359,7 +387,11 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
     finally:
         for f in [raw_file, m4a_file, thumb_file]:
             if os.path.exists(f):
-                os.remove(f)
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
+
 
 async def background_auto_tracker():
     while True:
@@ -395,6 +427,7 @@ async def background_auto_tracker():
         except Exception as e:
             log(f"Tracker error: {e}")
 
+
 @app.on_message(filters.command("start"))
 async def start_cmd(client, message):
     global TRACKER_RUNNING
@@ -410,6 +443,7 @@ async def start_cmd(client, message):
         "• Saare Auto-Set ek sath hatane ke liye: `/stopauto`"
     )
 
+
 @app.on_message(filters.command(["cancel", "stop"]))
 async def cancel_cmd(client, message):
     chat_id = message.chat.id
@@ -417,6 +451,7 @@ async def cancel_cmd(client, message):
     CANCEL_FLAGS[chat_id] = True
     USER_STATE.pop(user_id, None)
     await message.reply_text("🛑 **Stopped!** Chal raha batch download aur active selection cancel kar diya gaya hai.")
+
 
 @app.on_message(filters.command(["stopauto", "untrack"]))
 async def stop_auto_cmd(client, message):
@@ -445,6 +480,7 @@ async def stop_auto_cmd(client, message):
     else:
         await message.reply_text("❌ Is naam ki koi story Auto-Set me nahi mili. `/tracker` dekhein.")
 
+
 @app.on_message(filters.command("autoset"))
 async def autoset_cmd(client, message):
     global TRACKER_RUNNING
@@ -466,7 +502,7 @@ async def autoset_cmd(client, message):
     s_id = str(story.get("id") or query)
     episodes = story.get("episodes", [])
     ep_ids = [str(ep.get("id") if isinstance(ep, dict) else ep) for ep in episodes]
-    
+
     tracker = load_tracker()
     tracker[s_id] = {
         "title": story.get("title"),
@@ -484,6 +520,7 @@ async def autoset_cmd(client, message):
         reply_markup=btn
     )
 
+
 @app.on_message(filters.command("tracker"))
 async def tracker_cmd(client, message):
     tracker = load_tracker()
@@ -500,6 +537,7 @@ async def tracker_cmd(client, message):
 
     buttons.append([InlineKeyboardButton("🗑️ Stop All Auto-Sets", callback_data="unauto_ALL")])
     await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+
 
 @app.on_callback_query(filters.regex(r"^unauto_"))
 async def handle_unauto_callback(client, callback_query):
@@ -520,6 +558,7 @@ async def handle_unauto_callback(client, callback_query):
         await safe_edit(callback_query.message, f"🛑 **{title}** ka Auto-Set band kar diya gaya hai.")
     else:
         await callback_query.answer("Yeh pehle hi band ho chuka hai.", show_alert=True)
+
 
 @app.on_message(filters.text & ~filters.command(["start", "autoset", "tracker", "cancel", "stop", "stopauto", "untrack"]))
 async def handle_search_or_range(client, message):
@@ -587,6 +626,7 @@ async def handle_search_or_range(client, message):
     await status.delete()
     await message.reply_text(f"**Search Result For...**\n`{text}`\n\n👇 Story chunein:", reply_markup=InlineKeyboardMarkup(buttons))
 
+
 @app.on_callback_query(filters.regex(r"^sel_"))
 async def handle_story_click(client, callback_query):
     try:
@@ -651,6 +691,7 @@ async def handle_story_click(client, callback_query):
     else:
         await callback_query.message.reply_text(text=caption, reply_markup=buttons)
 
+
 @app.on_callback_query(filters.regex(r"^auto_"))
 async def handle_auto_button(client, callback_query):
     story_id = callback_query.data.split("_", 1)[1]
@@ -678,6 +719,7 @@ async def handle_auto_button(client, callback_query):
         reply_markup=stop_btn
     )
 
+
 @app.on_callback_query(filters.regex(r"^all_"))
 async def handle_all_episodes(client, callback_query):
     try:
@@ -697,6 +739,7 @@ async def handle_all_episodes(client, callback_query):
             await app.send_message(chat_id, "🛑 **All Episodes Download Cancelled!**")
             break
         await process_and_send_episode(chat_id, ep, idx, story.get("title"), story.get("coverImage"))
+
 
 @app.on_callback_query(filters.regex(r"^page_"))
 async def handle_select_episodes_grid(client, callback_query):
@@ -744,6 +787,7 @@ async def handle_select_episodes_grid(client, callback_query):
         reply_markup=InlineKeyboardMarkup(buttons)
     )
 
+
 @app.on_callback_query(filters.regex(r"^epdl_"))
 async def handle_single_episode(client, callback_query):
     try:
@@ -769,6 +813,7 @@ async def handle_single_episode(client, callback_query):
             None
         )
 
+
 login_to_site()
-log(">>> Naman Story Bot v9 (/api/episodes/{id}/audio) is READY!")
+log(">>> Naman Story Bot v10 (Extended Stream Timeout + Safe File Check) is READY!")
 app.run()
