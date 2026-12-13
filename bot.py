@@ -88,7 +88,7 @@ def login_to_site():
     payload = {"email": EMAIL, "password": PASSWORD}
     for url in login_urls:
         try:
-            res = session.post(url, json=payload, timeout=15)
+            res = session.post(url, json=payload, timeout=12)
             log(f"[LOGIN] {url} -> Status: {res.status_code}")
             if res.status_code in [200, 201]:
                 if not session.cookies.get("access_token"):
@@ -108,7 +108,7 @@ def login_to_site():
 
 def fetch_all_stories():
     try:
-        res = session.get(f"{BASE_URL}/api/stories", timeout=15)
+        res = session.get(f"{BASE_URL}/api/stories", timeout=12)
         if res.status_code == 200:
             data = res.json()
             return data if isinstance(data, list) else data.get("stories", [])
@@ -136,7 +136,7 @@ def get_full_story_details(identifier):
     ]
     for ep_url in endpoints:
         try:
-            r = session.get(ep_url, timeout=15)
+            r = session.get(ep_url, timeout=12)
             if r.status_code == 200:
                 detail = r.json()
                 if isinstance(detail, dict):
@@ -190,8 +190,6 @@ def get_audio_candidates(ep_id, ep_obj=None):
     debug_notes = []
 
     raw_audio = ep_obj.get("audioUrl") if isinstance(ep_obj, dict) else None
-    log(f"[EPISODE FIELDS] id={ep_id} | audioUrl={raw_audio}")
-
     candidates.append(f"{BASE_URL}/api/episodes/{ep_id}/audio")
 
     if isinstance(raw_audio, str) and raw_audio.strip():
@@ -199,38 +197,12 @@ def get_audio_candidates(ep_id, ep_obj=None):
         if resolved and resolved not in candidates:
             candidates.append(resolved)
     else:
-        debug_notes.append("audioUrl=None in list (using /audio stream)")
-
-    api_urls = [
-        f"{BASE_URL}/api/episodes/{ep_id}/audio-url",
-        f"{BASE_URL}/api/episodes/{ep_id}"
-    ]
-    for api_url in api_urls:
-        try:
-            res = session.get(api_url, timeout=15)
-            if res.status_code == 200:
-                try:
-                    d = res.json()
-                    if isinstance(d, dict):
-                        inner = d.get("data") or d.get("episode") or d
-                        u = d.get("audioUrl") or d.get("url") or d.get("signedUrl") or (inner.get("audioUrl") if isinstance(inner, dict) else None)
-                        if isinstance(u, str) and u.strip():
-                            res_u = resolve_media_url(u.strip())
-                            if res_u and res_u not in candidates:
-                                candidates.append(res_u)
-                except Exception:
-                    txt = res.text.strip().strip('"')
-                    if txt.startswith("http") and txt not in candidates:
-                        candidates.append(txt)
-            else:
-                debug_notes.append(f"{api_url.split('/')[-1]}:{res.status_code}")
-        except Exception:
-            pass
+        debug_notes.append("audioUrl=None")
 
     return candidates, " | ".join(debug_notes)
 
 
-def try_download_candidates(candidates, out_path):
+def download_audio_fast(candidates, out_path):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Referer": f"{BASE_URL}/"
@@ -240,27 +212,21 @@ def try_download_candidates(candidates, out_path):
             try:
                 if os.path.exists(out_path):
                     os.remove(out_path)
-                with session.get(url, headers=headers, stream=True, timeout=(15, 240)) as r:
+                with session.get(url, headers=headers, stream=True, timeout=(10, 120)) as r:
                     if r.status_code in [401, 403] and attempt == 0:
-                        log(f"[AUDIO AUTH] {r.status_code} on {url}, re-logging in...")
                         login_to_site()
                         continue
                     if r.status_code == 200:
                         with open(out_path, "wb") as f:
-                            for chunk in r.iter_content(chunk_size=1024 * 256):
+                            for chunk in r.iter_content(chunk_size=1024 * 1024):
                                 if chunk:
                                     f.write(chunk)
                         if os.path.exists(out_path) and os.path.getsize(out_path) > 5000:
                             return True, url
-                        else:
-                            log(f"[DL EMPTY/SMALL] {url}")
                     else:
-                        log(f"[DL STATUS] {url} -> {r.status_code}")
                         break
             except Exception as e:
-                log(f"[DL TRY FAIL] {url} -> {e}")
-                if attempt == 0:
-                    continue
+                log(f"[DL ERR] {url} -> {e}")
                 break
     return False, None
 
@@ -268,10 +234,10 @@ def try_download_candidates(candidates, out_path):
 def download_image_file(url, out_path):
     for getter in [requests.get, session.get]:
         try:
-            with getter(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=25) as r:
+            with getter(url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=15) as r:
                 if r.status_code == 200:
                     with open(out_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=1024 * 128):
+                        for chunk in r.iter_content(chunk_size=1024 * 256):
                             if chunk:
                                 f.write(chunk)
                     if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
@@ -286,7 +252,7 @@ def convert_to_m4a_compressed(input_file, output_m4a):
         return None
     try:
         cmd = [
-            "ffmpeg", "-y", "-i", input_file,
+            "ffmpeg", "-y", "-threads", "2", "-i", input_file,
             "-c:a", "aac", "-b:a", "64k",
             "-vn", output_m4a
         ]
@@ -309,15 +275,11 @@ def get_audio_duration_seconds(file_path, fallback_dur=0):
 async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cover=None):
     ep_id, btn_label, full_ep_title, ep_image_url = extract_episode_meta(ep_obj, idx, story_cover)
 
-    status = await app.send_message(chat_id, f"⏳ **{full_ep_title}** fetch ho raha hai...\n*(Rokne ke liye /cancel bhejein)*")
+    status = await app.send_message(chat_id, f"⏳ **{full_ep_title}**...")
     candidates, debug_info = get_audio_candidates(ep_id, ep_obj)
 
     if not candidates:
-        await safe_edit(
-            status,
-            f"❌ **{full_ep_title}** ka audio link server par available nahi hai.\n"
-            f"🔍 `Info: {debug_info}`"
-        )
+        await safe_edit(status, f"❌ **{full_ep_title}** ka audio link nahi mila.")
         return
 
     safe_name = re.sub(r'[\\/*?:"<>|]', "", full_ep_title).strip().replace(" ", "_")
@@ -326,20 +288,12 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
     thumb_file = f"thumb_{ep_id}.jpg"
 
     try:
-        await safe_edit(status, f"⬇️ Downloading **{full_ep_title}**...")
-        ok, used_url = try_download_candidates(candidates, raw_file)
-
+        ok, _ = download_audio_fast(candidates, raw_file)
         if not ok:
-            await safe_edit(
-                status,
-                f"❌ **{full_ep_title}** download nahi ho saka (timeout ya server response issue).\n"
-                f"🔗 `Tried: {candidates}`"
-            )
+            await safe_edit(status, f"❌ **{full_ep_title}** download nahi ho saka.")
             return
 
-        await safe_edit(status, f"⚡ M4A 64k compression...")
         final_file = convert_to_m4a_compressed(raw_file, m4a_file)
-
         if not final_file or not os.path.exists(final_file) or os.path.getsize(final_file) < 1000:
             await safe_edit(status, f"❌ **{full_ep_title}** ki audio file valid nahi ban payi.")
             return
@@ -350,29 +304,29 @@ async def process_and_send_episode(chat_id, ep_obj, idx, story_title, story_cove
         duration_text = f"{mins:02d}:{secs:02d}"
         size_mb = os.path.getsize(final_file) / (1024 * 1024)
 
-        if ep_image_url:
-            if download_image_file(ep_image_url, thumb_file):
-                try:
-                    await app.send_photo(
-                        chat_id=chat_id,
-                        photo=thumb_file,
-                        caption=(
-                            f"🎬 **{full_ep_title}**\n"
-                            f"📖 **Series:** {story_title}\n"
-                            f"🏷️ **Episode:** `{btn_label}`"
-                        )
+        has_thumb = False
+        if ep_image_url and download_image_file(ep_image_url, thumb_file):
+            has_thumb = True
+            try:
+                await app.send_photo(
+                    chat_id=chat_id,
+                    photo=thumb_file,
+                    caption=(
+                        f"🎬 **{full_ep_title}**\n"
+                        f"📖 **Series:** {story_title}\n"
+                        f"🏷️ **Episode:** `{btn_label}`"
                     )
-                except Exception as e:
-                    log(f"Photo send err: {e}")
+                )
+            except Exception as e:
+                log(f"Photo send err: {e}")
 
-        await safe_edit(status, f"⬆️ Uploading **{full_ep_title}**...")
         await app.send_audio(
             chat_id=chat_id,
             audio=final_file,
             title=full_ep_title,
             performer=story_title,
             duration=duration_sec,
-            thumb=thumb_file if os.path.exists(thumb_file) else None,
+            thumb=thumb_file if has_thumb else None,
             caption=(
                 f"🎵 **{full_ep_title}**\n"
                 f"📖 **Story:** {story_title}\n"
@@ -450,7 +404,7 @@ async def cancel_cmd(client, message):
     user_id = message.from_user.id
     CANCEL_FLAGS[chat_id] = True
     USER_STATE.pop(user_id, None)
-    await message.reply_text("🛑 **Stopped!** Chal raha batch download aur active selection cancel kar diya gaya hai.")
+    await message.reply_text("🛑 **Stopped!** Chal raha batch download cancel kar diya gaya hai.")
 
 
 @app.on_message(filters.command(["stopauto", "untrack"]))
@@ -528,7 +482,7 @@ async def tracker_cmd(client, message):
         await message.reply_text("ℹ️ Koi bhi story Auto-Set par nahi hai.")
         return
 
-    text = "📋 **Active Auto-Trackers:**\n*(Band karne ke liye neeche button dabayein)*\n\n"
+    text = "📋 **Active Auto-Trackers:**\n\n"
     buttons = []
     for s_id, d in tracker.items():
         title = d.get("title", s_id)
@@ -815,5 +769,5 @@ async def handle_single_episode(client, callback_query):
 
 
 login_to_site()
-log(">>> Naman Story Bot v10 (Extended Stream Timeout + Safe File Check) is READY!")
+log(">>> Naman Story Bot v11 (Fast Stream & Compression) is READY!")
 app.run()
